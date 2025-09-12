@@ -6,6 +6,12 @@
 (define-constant ERR-INSUFFICIENT-BALANCE (err u105))
 (define-constant ERR-BILL-NOT-SETTLED (err u106))
 
+(define-constant ERR-TEMPLATE-NOT-FOUND (err u201))
+(define-constant ERR-TEMPLATE-INACTIVE (err u202))
+(define-constant ERR-TEMPLATE-LIMIT-EXCEEDED (err u203))
+
+(define-data-var template-counter uint u0)
+
 (define-data-var bill-counter uint u0)
 
 (define-map bills uint {
@@ -203,4 +209,108 @@
             none
         )
     )
+)
+
+
+(define-map bill-templates uint {
+    creator: principal,
+    name: (string-ascii 50),
+    default-title: (string-ascii 100),
+    default-participants: (list 10 principal),
+    expense-categories: (list 5 (string-ascii 50)),
+    active: bool,
+    created-at: uint,
+    usage-count: uint
+})
+
+(define-map user-templates principal (list 20 uint))
+
+(define-private (get-next-template-id)
+    (begin
+        (var-set template-counter (+ (var-get template-counter) u1))
+        (var-get template-counter)
+    )
+)
+
+(define-public (create-template 
+    (name (string-ascii 50))
+    (default-title (string-ascii 100))
+    (default-participants (list 10 principal))
+    (expense-categories (list 5 (string-ascii 50))))
+    (let (
+        (template-id (get-next-template-id))
+        (creator tx-sender)
+        (current-height stacks-block-height)
+        (current-templates (default-to (list) (map-get? user-templates creator)))
+    )
+        (asserts! (< (len current-templates) u20) ERR-TEMPLATE-LIMIT-EXCEEDED)
+        
+        (map-set bill-templates template-id {
+            creator: creator,
+            name: name,
+            default-title: default-title,
+            default-participants: default-participants,
+            expense-categories: expense-categories,
+            active: true,
+            created-at: current-height,
+            usage-count: u0
+        })
+        
+        (map-set user-templates creator 
+            (unwrap! (as-max-len? (append current-templates template-id) u20) ERR-TEMPLATE-LIMIT-EXCEEDED))
+        
+        (ok template-id)
+    )
+)
+
+(define-public (create-bill-from-template (template-id uint))
+    (let (
+        (template-data (unwrap! (map-get? bill-templates template-id) ERR-TEMPLATE-NOT-FOUND))
+        (bill-id (get-next-bill-id))
+        (creator tx-sender)
+        (current-height stacks-block-height)
+    )
+        (asserts! (get active template-data) ERR-TEMPLATE-INACTIVE)
+        
+        (map-set bills bill-id {
+            creator: creator,
+            title: (get default-title template-data),
+            total-amount: u0,
+            participants: (get default-participants template-data),
+            settled: false,
+            created-at: current-height
+        })
+        
+        (map-set bill-expenses bill-id (list))
+        
+        (map-set bill-templates template-id 
+            (merge template-data {usage-count: (+ (get usage-count template-data) u1)}))
+        
+        (ok bill-id)
+    )
+)
+
+(define-public (toggle-template (template-id uint))
+    (let (
+        (template-data (unwrap! (map-get? bill-templates template-id) ERR-TEMPLATE-NOT-FOUND))
+    )
+        (asserts! (is-eq (get creator template-data) tx-sender) ERR-NOT-AUTHORIZED)
+        
+        (map-set bill-templates template-id 
+            (merge template-data {active: (not (get active template-data))}))
+        
+        (ok true)
+    )
+)
+
+(define-read-only (get-template (template-id uint))
+    (map-get? bill-templates template-id)
+)
+
+(define-read-only (get-user-templates (user principal))
+    (map-get? user-templates user)
+)
+
+(define-read-only (get-total-templates)
+    (var-get template-counter)
 )
