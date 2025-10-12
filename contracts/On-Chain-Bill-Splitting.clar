@@ -10,6 +10,14 @@
 (define-constant ERR-TEMPLATE-INACTIVE (err u202))
 (define-constant ERR-TEMPLATE-LIMIT-EXCEEDED (err u203))
 
+(define-constant ERR-RECURRING-NOT-FOUND (err u301))
+(define-constant ERR-RECURRING-INACTIVE (err u302))
+(define-constant ERR-NOT-DUE (err u303))
+(define-constant ERR-INVALID-FREQUENCY (err u304))
+
+(define-data-var recurring-counter uint u0)
+
+
 (define-data-var template-counter uint u0)
 
 (define-data-var bill-counter uint u0)
@@ -313,4 +321,104 @@
 
 (define-read-only (get-total-templates)
     (var-get template-counter)
+)
+
+(define-map recurring-bills uint {
+    creator: principal,
+    title: (string-ascii 100),
+    participants: (list 10 principal),
+    frequency: uint,
+    next-due-date: uint,
+    active: bool,
+    created-at: uint,
+    total-executions: uint
+})
+
+(define-map user-recurring-bills principal (list 15 uint))
+
+(define-private (get-next-recurring-id)
+    (begin
+        (var-set recurring-counter (+ (var-get recurring-counter) u1))
+        (var-get recurring-counter)
+    )
+)
+
+(define-private (calculate-next-due-date (current-date uint) (frequency uint))
+    (+ current-date frequency)
+)
+
+(define-public (create-recurring-bill 
+    (title (string-ascii 100))
+    (participants (list 10 principal))
+    (frequency uint))
+    (let (
+        (recurring-id (get-next-recurring-id))
+        (creator tx-sender)
+        (current-height stacks-block-height)
+        (user-recurring (default-to (list) (map-get? user-recurring-bills creator)))
+    )
+        (asserts! (>= frequency u144) ERR-INVALID-FREQUENCY)
+        (asserts! (< (len user-recurring) u15) ERR-TEMPLATE-LIMIT-EXCEEDED)
+        
+        (map-set recurring-bills recurring-id {
+            creator: creator,
+            title: title,
+            participants: participants,
+            frequency: frequency,
+            next-due-date: (+ current-height frequency),
+            active: true,
+            created-at: current-height,
+            total-executions: u0
+        })
+        
+        (map-set user-recurring-bills creator 
+            (unwrap! (as-max-len? (append user-recurring recurring-id) u15) ERR-TEMPLATE-LIMIT-EXCEEDED))
+        
+        (ok recurring-id)
+    )
+)
+
+(define-public (execute-recurring-bill (recurring-id uint))
+    (let (
+        (recurring-data (unwrap! (map-get? recurring-bills recurring-id) ERR-RECURRING-NOT-FOUND))
+        (current-height stacks-block-height)
+    )
+        (asserts! (get active recurring-data) ERR-RECURRING-INACTIVE)
+        (asserts! (>= current-height (get next-due-date recurring-data)) ERR-NOT-DUE)
+        
+        (let (
+            (bill-id (unwrap! (create-bill (get title recurring-data) (get participants recurring-data)) ERR-RECURRING-NOT-FOUND))
+            (new-due-date (calculate-next-due-date current-height (get frequency recurring-data)))
+        )
+            (map-set recurring-bills recurring-id 
+                (merge recurring-data {
+                    next-due-date: new-due-date,
+                    total-executions: (+ (get total-executions recurring-data) u1)
+                }))
+            (ok bill-id)
+        )
+    )
+)
+
+(define-public (toggle-recurring-bill (recurring-id uint))
+    (let (
+        (recurring-data (unwrap! (map-get? recurring-bills recurring-id) ERR-RECURRING-NOT-FOUND))
+    )
+        (asserts! (is-eq (get creator recurring-data) tx-sender) ERR-NOT-AUTHORIZED)
+        (map-set recurring-bills recurring-id 
+            (merge recurring-data {active: (not (get active recurring-data))}))
+        (ok true)
+    )
+)
+
+(define-read-only (get-recurring-bill (recurring-id uint))
+    (map-get? recurring-bills recurring-id)
+)
+
+(define-read-only (get-user-recurring-bills (user principal))
+    (map-get? user-recurring-bills user)
+)
+
+(define-read-only (get-total-recurring-bills)
+    (var-get recurring-counter)
 )
