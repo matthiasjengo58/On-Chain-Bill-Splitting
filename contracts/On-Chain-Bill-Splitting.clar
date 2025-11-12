@@ -15,6 +15,11 @@
 (define-constant ERR-NOT-DUE (err u303))
 (define-constant ERR-INVALID-FREQUENCY (err u304))
 
+(define-constant ERR-DISPUTE-EXISTS (err u401))
+(define-constant ERR-DISPUTE-NOT-FOUND (err u402))
+(define-constant ERR-ALREADY-VOTED (err u403))
+(define-constant ERR-UNRESOLVED-DISPUTES (err u404))
+
 (define-data-var recurring-counter uint u0)
 
 
@@ -109,6 +114,7 @@
     )
         (asserts! (is-eq (get creator bill-data) tx-sender) ERR-NOT-AUTHORIZED)
         (asserts! (not (get settled bill-data)) ERR-BILL-ALREADY-SETTLED)
+        (asserts! (not (has-unresolved-disputes bill-id)) ERR-UNRESOLVED-DISPUTES)
         
         (calculate-all-balances bill-id participants share-per-person)
         (map-set bills bill-id (merge bill-data {settled: true}))
@@ -421,4 +427,96 @@
 
 (define-read-only (get-total-recurring-bills)
     (var-get recurring-counter)
+)
+
+(define-map expense-disputes {bill-id: uint, expense-index: uint} {
+    disputer: principal,
+    reason: (string-ascii 200),
+    created-at: uint,
+    votes-approve: uint,
+    votes-reject: uint,
+    resolved: bool,
+    approved: bool
+})
+
+(define-map dispute-votes {bill-id: uint, expense-index: uint, voter: principal} bool)
+
+(define-private (has-unresolved-disputes (bill-id uint))
+    (let (
+        (expenses (default-to (list) (map-get? bill-expenses bill-id)))
+        (result (fold check-dispute-status expenses {bill-id: bill-id, index: u0, has-dispute: false}))
+    )
+        (get has-dispute result)
+    )
+)
+
+(define-private (check-dispute-status 
+    (expense {payer: principal, amount: uint, description: (string-ascii 200)})
+    (acc {bill-id: uint, index: uint, has-dispute: bool}))
+    (let (
+        (current-dispute (map-get? expense-disputes {bill-id: (get bill-id acc), expense-index: (get index acc)}))
+    )
+        {
+            bill-id: (get bill-id acc),
+            index: (+ (get index acc) u1),
+            has-dispute: (or (get has-dispute acc) 
+                (match current-dispute dispute-data (and (not (get resolved dispute-data)) true) false))
+        }
+    )
+)
+
+(define-public (dispute-expense (bill-id uint) (expense-index uint) (reason (string-ascii 200)))
+    (let (
+        (bill-data (unwrap! (map-get? bills bill-id) ERR-BILL-NOT-FOUND))
+        (disputer tx-sender)
+        (current-height stacks-block-height)
+    )
+        (asserts! (is-participant bill-id disputer) ERR-PARTICIPANT-NOT-FOUND)
+        (asserts! (not (get settled bill-data)) ERR-BILL-ALREADY-SETTLED)
+        (asserts! (is-none (map-get? expense-disputes {bill-id: bill-id, expense-index: expense-index})) ERR-DISPUTE-EXISTS)
+        
+        (map-set expense-disputes {bill-id: bill-id, expense-index: expense-index} {
+            disputer: disputer,
+            reason: reason,
+            created-at: current-height,
+            votes-approve: u0,
+            votes-reject: u0,
+            resolved: false,
+            approved: false
+        })
+        (ok true)
+    )
+)
+
+(define-public (vote-on-dispute (bill-id uint) (expense-index uint) (approve bool))
+    (let (
+        (dispute-data (unwrap! (map-get? expense-disputes {bill-id: bill-id, expense-index: expense-index}) ERR-DISPUTE-NOT-FOUND))
+        (voter tx-sender)
+        (bill-data (unwrap! (map-get? bills bill-id) ERR-BILL-NOT-FOUND))
+        (participant-count (len (get participants bill-data)))
+    )
+        (asserts! (is-participant bill-id voter) ERR-PARTICIPANT-NOT-FOUND)
+        (asserts! (not (get resolved dispute-data)) ERR-DISPUTE-NOT-FOUND)
+        (asserts! (is-none (map-get? dispute-votes {bill-id: bill-id, expense-index: expense-index, voter: voter})) ERR-ALREADY-VOTED)
+        
+        (let (
+            (new-approve (if approve (+ (get votes-approve dispute-data) u1) (get votes-approve dispute-data)))
+            (new-reject (if (not approve) (+ (get votes-reject dispute-data) u1) (get votes-reject dispute-data)))
+            (majority (/ participant-count u2))
+        )
+            (map-set dispute-votes {bill-id: bill-id, expense-index: expense-index, voter: voter} approve)
+            
+            (if (> new-approve majority)
+                (map-set expense-disputes {bill-id: bill-id, expense-index: expense-index}
+                    (merge dispute-data {votes-approve: new-approve, resolved: true, approved: true}))
+                (if (> new-reject majority)
+                    (map-set expense-disputes {bill-id: bill-id, expense-index: expense-index}
+                        (merge dispute-data {votes-reject: new-reject, resolved: true, approved: false}))
+                    (map-set expense-disputes {bill-id: bill-id, expense-index: expense-index}
+                        (merge dispute-data {votes-approve: new-approve, votes-reject: new-reject}))
+                )
+            )
+            (ok true)
+        )
+    )
 )
